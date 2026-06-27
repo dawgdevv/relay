@@ -19,6 +19,7 @@ The damage is silent and cumulative. A session does not crash when it operates o
 59% of developers regularly use three or more AI tools. When context is inconsistent across those tools, the problem compounds silently into entire features without anyone catching it.
 
 The practical result is that developers spend significant time doing manual context synchronization:
+
 - Copy-pasting relevant decisions from one session into another
 - Re-explaining the same architectural choice to each session separately
 - Discovering mid-PR that two sessions made incompatible assumptions
@@ -50,7 +51,7 @@ These tools are read-only. They tell you after the fact that two sessions diverg
 
 ### Agent Memory / Context Windows
 
-Larger context windows and persistent memory solve the problem of *a single session* forgetting what happened earlier in *its own conversation*. They do not solve the problem of *one session* not knowing what happened in *a different session*.
+Larger context windows and persistent memory solve the problem of _a single session_ forgetting what happened earlier in _its own conversation_. They do not solve the problem of _one session_ not knowing what happened in _a different session_.
 
 ---
 
@@ -75,4 +76,4 @@ But that shift does not cover the developer profile Relay targets:
 - Projects where the developer does not trust autonomous orchestration with cross-domain architectural decisions
 - Cases where accumulated session context is too valuable to discard by spinning up fresh orchestrated subagents
 
-This is a real, specific user profile — not a mass market, but a validated one. And it is the user profile for whom the peer-to-peer coordination model is not just acceptable but *preferable* to orchestration.
+This is a real, specific user profile — not a mass market, but a validated one. And it is the user profile for whom the peer-to-peer coordination model is not just acceptable but _preferable_ to orchestration.
