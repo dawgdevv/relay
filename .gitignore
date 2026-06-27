@@ -1,0 +1,40 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+
+# TypeScript cache
+*.tsbuildinfo
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Relay runtime state
+~/.relay/
+
+# Debug scripts (scratch files, not part of the build)
+tmp/
+
+# OpenCode local database (runtime artifact, not source)
+opencode.db
+*.db
+*.db-shm
+*.db-wal
+
+# Logs
+*.log
+relay-debug.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo

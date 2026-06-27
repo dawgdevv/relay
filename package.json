@@ -1,0 +1,22 @@
+{
+  "name": "relay",
+  "version": "0.0.1",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "relay": "./bin/relay.cjs"
+  },
+  "scripts": {
+    "doctor": "node bin/relay.cjs doctor"
+  },
+  "dependencies": {
+    "commander": "^15.0.0",
+    "tsx": "^4.19.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}
