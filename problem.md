@@ -26,6 +26,8 @@ The practical result is that developers spend significant time doing manual cont
 
 This is a coordination tax on every multi-session workflow. It scales with the number of sessions, the length of each session, and the rate of cross-domain decisions. The longer you work, the worse it gets.
 
+There is also a **cold-start gap**: even after two sessions are linked, coordination tools that wait for the first compaction cycle leave peers blind for 20–30 minutes while each session accumulates enough turns to trigger a milestone summary. Relay closes this gap at connect time by exporting session history and bootstrapping the graph immediately — before any compaction fires.
+
 ---
 
 ## What Does Not Solve This

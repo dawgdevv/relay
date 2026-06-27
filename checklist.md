@@ -104,8 +104,9 @@ cat ~/.relay/sessions.json
   - [ ] Show `ora` spinner: "Checking sessions..."
   - [ ] Read all sessions from registry
   - [ ] For each session, call `pingHealth(port)`
+  - [ ] For live sessions: fetch `GET /session/:id` via SDK and read `title` for display
   - [ ] Render table with `chalk`:
-    - [ ] Columns: `ROLE | PORT | DIRECTORY | STATUS | STARTED | LAST COMPACTED`
+    - [ ] Columns: `ROLE | TITLE | PORT | DIRECTORY | STATUS | STARTED | LAST COMPACTED`
     - [ ] Status: `chalk.green('live')` or `chalk.red('dead')`
     - [ ] Last compacted: `chalk.dim('never')` if null, relative time otherwise
   - [ ] If no sessions: print `chalk.dim('No sessions registered. Run: relay opencode --role <name>')`
@@ -149,7 +150,7 @@ tsx src/cli/index.ts list
   - [ ] Subscribe to `client.event.list()` with `for await`
   - [ ] On `server.connected` event: call `GET /session/:id/message`, store last-seen message ID for reconciliation
   - [ ] On `session.idle` event: log `[${role}] session idle`, fetch `GET /session/:id/message`, fetch `GET /session/:id/diff`, log changed files, call `onEvent({ type: 'idle', ... })`
-  - [ ] On `session.compacted` event: log `[${role}] session compacted`, fetch `GET /session/:id/message`, find part with `summary: true`, log its full text, call `onEvent({ type: 'compacted', ... })`
+  - [ ] On `session.compacted` event: log `[${role}] session compacted`, fetch `GET /session/:id/message`, find most recent part with `type === 'compaction' && summary === true`, log its full text, call `onEvent({ type: 'compacted', ... })`
   - [ ] Return an unsubscribe function that calls `stream.controller.abort()`
 
 ### 3.3 SSE Reconnect Logic
@@ -410,14 +411,20 @@ cat ~/.relay/graph.json | jq '.nodes[] | select(.tier==1) | .filesChanged'
   - [ ] Call `markCompactionCompleted(sessionId)`
   - [ ] Reset per-session counters: `watchlistHits = 0, turns = 0, lastCompactedAt = Date.now()`
 
-### 5.8 Startup Compaction in `relay connect`
+### 5.8 Connect-Time Bootstrap in `relay connect`
 
-- [ ] Add `triggerInitialCompaction(role, port, sessionId): Promise<void>` in `src/daemon/compaction.ts`:
-  - [ ] Check `canTriggerCompaction()` — if session is above 65%, skip and log warning
-  - [ ] Call `markCompactionStarted(sessionId)`, call `POST /session/:id/compact`
-  - [ ] Wait for `session.compacted` SSE event (or poll until `GET /session/:id/message` returns a compaction part)
-  - [ ] Call `markCompactionCompleted(sessionId)`
-- [ ] Wire in `relay connect`: before starting watcher loop, call `triggerInitialCompaction()` on both sessions
+- [ ] Create `src/daemon/bootstrap.ts`
+- [ ] Implement `exportSession(sessionId): Promise<ExportedSession>`:
+  - [ ] `execa('opencode', ['session', 'export', sessionId, '--format', 'json'])`
+  - [ ] Parse stdout as JSON
+- [ ] Implement `extractBootstrapFromExport(export): BootstrapNodeData`:
+  - [ ] Take last 15 assistant messages
+  - [ ] Collect `filesChanged` from tool calls where `tool === 'edit' || tool === 'write'`
+  - [ ] Extract goal/workDone text from last turn
+- [ ] Implement `writeBootstrapNode(role, sessionId, data): GraphNode` — create Tier 1 node if none exists
+- [ ] Implement `injectBootstrapNode(targetRole, sourceRole, node)` — format as `[Relay · {role} · bootstrap]`, call `promptAsync`
+- [ ] Wire in `relay connect`: export both sessions → write bootstrap nodes → inject to peers → start watcher loop
+- [ ] Do not trigger compaction at connect — bootstrap replaces initial compaction
 
 ### Phase 5 Smoke Test
 
@@ -464,7 +471,7 @@ cat ~/.relay/sessions.json | jq '.injectionLog'
 - [ ] Implement the command:
   - [ ] Call `reconcileRegistry()` — verify both roles are live, throw if either is dead
   - [ ] Write bidirectional edges to registry: `{ from: roleA, to: roleB }` and `{ from: roleB, to: roleA }`
-  - [ ] Call `triggerInitialCompaction()` on both sessions, log progress
+  - [ ] Export both sessions and run connect-time bootstrap (write Tier 1 nodes, inject `[Relay · role · bootstrap]` to peers)
   - [ ] Start `watchSession()` on both sessions with the full `onEvent` handler (update graph + inject + milestone compaction)
   - [ ] Print live feed with timestamps:
     - `[HH:MM:SS] {role} idle — {N} files changed`
@@ -536,7 +543,7 @@ tsx src/cli/index.ts opencode --role frontend
 tsx src/cli/index.ts opencode --role backend
 
 tsx src/cli/index.ts connect frontend backend
-# Expected: initial compaction triggered on both, live feed starts
+# Expected: session export bootstrap on both, bootstrap injections to peers, live feed starts
 
 # In backend session: make a real change (edit an auth file)
 # Watch the live feed — should see idle events, then watchlist alert injected
@@ -564,10 +571,10 @@ Run all of these before calling V1 done:
 
 - [ ] `relay opencode --role frontend` → TUI opens, `~/.relay/sessions.json` has correct entry
 - [ ] `relay opencode --role backend` → second TUI opens, two entries in registry
-- [ ] `relay list` → both sessions show as `live` with correct ports and directories
+- [ ] `relay list` → both sessions show as `live` with correct ports, titles, and directories
 - [ ] Kill backend server manually → `relay list` shows backend as `dead`
 - [ ] Restart backend → `relay list` shows backend as `live` again
-- [ ] `relay connect frontend backend` → live feed starts, both sessions compacted on startup
+- [ ] `relay connect frontend backend` → bootstrap injections to both peers within seconds, live feed starts
 - [ ] Ask backend AI to edit a file on the watchlist → frontend session receives `[Relay · change detected]` message within the same turn cycle
 - [ ] Wait for or trigger backend compaction → frontend session receives `[Relay · compaction]` message with `PEER_AWARENESS` populated
 - [ ] Verify `peerAwareness` in injected message reflects frontend's current goal/files

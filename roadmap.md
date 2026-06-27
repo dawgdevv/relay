@@ -45,7 +45,8 @@ Build in layer order. Each layer is testable in isolation before the next one de
 - [ ] Implement `relay list`:
   - Read registry
   - Ping each registered port
-  - Render table: `role | port | directory | status (live/dead) | started | last compacted`
+  - For live sessions: fetch `GET /session/:id` and read the `title` field for human-readable labels
+  - Render table: `role | title | port | directory | status (live/dead) | started | last compacted`
   - Use `chalk` for color (green = live, red = dead) and `ora` spinner while pinging
 
 **Anti-pattern to avoid:** Do not rely on PID existence checks to determine if a server is alive. The inner OpenCode server detaches from its parent (PPID becomes 1). A PID check tells you nothing about the inner server's state. The only reliable liveness signal is a successful HTTP response from `GET /global/health`. Poll at startup; do not poll continuously.
@@ -63,7 +64,7 @@ Build in layer order. Each layer is testable in isolation before the next one de
 - [ ] Implement `watchSession(role, client)`:
   - Subscribe to `client.event.list()` SSE stream
   - On `server.connected`: treat as reconciliation trigger — fetch `GET /session/:id/message` and store last-seen message ID
-  - On `session.compacted`: log that compaction fired, fetch messages from REST, identify the part with `summary: true`, log its full text and confirm the structured sections (GOAL, WORK_DONE, FILES_CHANGED, DECISIONS, REMAINING, PEER_AWARENESS) are present
+  - On `session.compacted`: log that compaction fired, fetch messages from REST, find the most recent part with `type === 'compaction' && summary === true`, log its full text and confirm the structured sections (GOAL, WORK_DONE, FILES_CHANGED, DECISIONS, REMAINING, PEER_AWARENESS) are present
   - On `session.idle`: log idle, fetch messages and diff from REST, log changed files
   - On stream error or disconnect: reconnect with exponential backoff (500ms → 1s → 2s → 4s → max 30s), reconcile on reconnect
 - [ ] Implement `reconcileOnReconnect(sessionId, lastSeenMessageId)`:
@@ -156,9 +157,27 @@ Supersession is write-before-inject. Old node must be marked superseded before t
   - Evaluate milestones: `watchlistHitsThisSession >= 3 || minutesSinceLastCompaction > 20 || turnsThisSession >= 15`
   - If milestone met and `canTriggerCompaction()` returns true: add to `compactionInProgress`, call `POST /session/:id/compact`
   - In `session.compacted` handler: remove from `compactionInProgress`, update `recentlyCompacted`
-- [ ] Implement `relay connect` startup compaction: trigger initial compaction on both sessions (with `canTriggerCompaction()` guard), wait for `session.compacted` on both before starting the full watcher loop
+- [ ] Implement connect-time bootstrap in `src/daemon/bootstrap.ts`:
+  - Export both sessions: `execa('opencode', ['session', 'export', sessionId, '--format', 'json'])`
+  - Extract last 15 assistant messages; collect `filesChanged` from edit/write tool calls; extract text from last turn for `workDone` / `goal`
+  - Write bootstrap Tier 1 nodes for each role (no supersession — nodes may not exist yet)
+  - Inject bootstrap context into each peer as `[Relay · {role} · bootstrap]`
+  - No LLM call; no compaction trigger at connect
+- [ ] Wire in `relay connect`: call bootstrap on both sessions before starting the watcher loop
 - [ ] Test dedup guard: trigger compaction manually, confirm `compactionInProgress` blocks a second trigger until cleared. Confirm `recentlyCompacted` blocks re-trigger for 20 minutes.
 - [ ] Test loop guard: inject a `[Relay]`-tagged message into a session, confirm the daemon skips `updateTurnNode()` on the next `session.idle`, confirm the next `session.compacted` does not produce a further injection.
+
+**Injection message template — bootstrap node (connect-time only):**
+```
+[Relay · {fromRole} · bootstrap]
+
+GOAL: {node.goal}
+WORK_DONE:
+{node.workDone.map(x => `• ${x}`).join('\n')}
+FILES_CHANGED: {node.filesChanged.join(', ')}
+
+Context from {fromRole} session history (last 15 turns). Full compaction summary will follow on next milestone.
+```
 
 **Injection message template — compaction node:**
 ```
@@ -193,7 +212,7 @@ These changes may contradict each other. Review required.
 
 **Anti-pattern to avoid (critical):** Dedup guards must exist before Relay-triggered compaction is enabled. Do not add the `POST /session/:id/compact` call without `compactionInProgress` and `recentlyCompacted` in place. The cascade failure is silent at first and then accelerates until tokens are exhausted.
 
-**Done when:** Run two connected sessions. Relay triggers initial compaction on both at startup. Confirm: (1) compaction summaries are intercepted and graph nodes written with `peerAwareness` field populated from the other session's current state, (2) peer session receives correctly-formatted injection, (3) watchlist file change produces an alert in the peer session on the next `session.idle`, (4) peer session responding to injection does not trigger further injection (loop guard confirmed), (5) manual second compaction trigger within 20 minutes is blocked by `recentlyCompacted` guard.
+**Done when:** Run two connected sessions. Relay bootstraps both from session export at connect — peer sessions receive bootstrap injections within seconds. Confirm: (1) compaction summaries are intercepted and graph nodes written with `peerAwareness` field populated from the other session's current state, (2) peer session receives correctly-formatted injection on compaction, (3) watchlist file change produces an alert in the peer session on the next `session.idle`, (4) peer session responding to injection does not trigger further injection (loop guard confirmed), (5) manual second compaction trigger within 20 minutes is blocked by `recentlyCompacted` guard.
 
 ---
 
@@ -206,9 +225,8 @@ These changes may contradict each other. Review required.
 - [ ] Implement `relay connect <roleA> <roleB>`:
   - Call `reconcileRegistry()` — verify both sessions are live
   - Write bidirectional edges `{ from: roleA, to: roleB }` and `{ from: roleB, to: roleA }` to connections
-  - Trigger compaction on both sessions (with usage guard), wait for `session.compacted` on both
+  - Export both sessions and run connect-time bootstrap (write Tier 1 nodes, inject bootstrap context to peers)
   - Start `watchSession()` daemon on both sessions
-  - Start `watchlistPoller()` daemon
   - Print live feed: `[12:04:32] backend compacted → graph updated → injecting into frontend...` → `[12:04:33] ✓ injected`
   - Run until SIGINT
 - [ ] Implement `relay status`:
@@ -236,7 +254,7 @@ The definition of done for Relay V1 (pure sidecar — no plugin):
 
 - [ ] `relay opencode --role frontend` and `relay opencode --role backend` start two independent OpenCode sessions (or: `relay connect` attaches to existing sessions)
 - [ ] `relay list` shows both sessions as live with correct roles, ports, and last-compacted timestamps
-- [ ] `relay connect frontend backend` triggers initial compaction on both sessions (with 65% usage guard) and starts the coordination loop
+- [ ] `relay connect frontend backend` exports both sessions, bootstraps graph nodes, injects peer context, and starts the coordination loop
 - [ ] When a session writes a file on any turn, the live Tier 1 graph node for that role updates with `filesChanged` after `session.idle` fires
 - [ ] When a watchlist file is modified, the peer session receives a brief alert on the same `session.idle` cycle (no separate poller needed — daemon handles it inline)
 - [ ] When the backend session compacts, the frontend session receives a correctly-structured injection within 10 seconds, including a `PEER_AWARENESS` field constructed from the frontend's current graph state
@@ -280,7 +298,9 @@ interface AgentAdapter {
     onCompacted: (sessionId: string) => void,
     onIdle: (sessionId: string) => void
   ): () => void
-  getCompactionSummary(sessionId: string): Promise<string | null>
+  getCompactionSummary(sessionId: string): Promise<string | null>  // GET /message → compaction part
+  getSessionTitle(sessionId: string): Promise<string>               // GET /session/:id → title
+  exportSession(sessionId: string): Promise<ExportedSession>         // opencode session export subprocess
   getDiff(sessionId: string): Promise<FileDiff[]>
   inject(sessionId: string, message: string): Promise<void>
   triggerCompaction(sessionId: string): Promise<void>

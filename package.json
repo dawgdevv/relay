@@ -9,14 +9,23 @@
     "relay": "./bin/relay.cjs"
   },
   "scripts": {
-    "doctor": "node bin/relay.cjs doctor"
+    "dev": "node --import tsx/esm src/index.ts",
+    "build": "tsup src/index.ts --format cjs --outDir dist --dts",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@opencode-ai/sdk": "^1.17.11",
+    "chalk": "^5.6.2",
     "commander": "^15.0.0",
+    "conf": "^15.1.0",
+    "execa": "^9.6.1",
+    "get-port": "^7.2.0",
+    "ora": "^9.4.1",
     "tsx": "^4.19.4"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
+    "tsup": "^8.5.1",
     "typescript": "^5.8.3"
   }
 }

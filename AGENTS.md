@@ -132,7 +132,9 @@ These are confirmed bugs, constraints, and behaviors that affect every layer of 
 
 **Relay triggers compaction, not OpenCode's overflow.** The 65% guard (not 70%, not 75%) is correct. There is a confirmed infinite loop bug if compaction is triggered when the session is already near the overflow limit. The `compactionInProgress` set prevents re-entry. The `recentlyCompacted` map enforces a 20-minute minimum gap. Both must be in place before any `POST /session/:id/compact` call.
 
-**Two mechanisms update the graph in V1 (not three).** `session.idle` + `GET /diff` updates the live Tier 1 node after every turn — file-level changes are captured per-turn. `session.compacted` writes a full structured node with `peerAwareness` post-processed from the current graph state. Both run in the daemon over pure HTTP. The plugin's per-file-write Hook 1 and compaction-prompt Hook 3 improve granularity in V1.5 but are not needed in V1.
+**Two ongoing mechanisms update the graph in V1 (plus connect-time bootstrap).** `session.idle` + `GET /diff` updates the live Tier 1 node after every turn — file-level changes are captured per-turn. `session.compacted` writes a full structured node with `peerAwareness` post-processed from the current graph state. Both run in the daemon over pure HTTP. On `relay connect`, `opencode session export` bootstraps initial Tier 1 nodes from the last 15 messages — zero LLM, no cold start. The plugin's per-file-write Hook 1 and compaction-prompt Hook 3 improve granularity in V1.5 but are not needed in V1.
+
+**There is no `/summary` HTTP endpoint.** Compaction summaries live in the message list as parts where `type === 'compaction' && summary === true`. Session titles live on `GET /session/:id`. Full history is available via `opencode session export` (CLI subprocess only).
 
 **One Tier 1 node per role, always.** The graph never holds more than one live node per role. Every compaction replaces the previous one. This constraint prevents staleness, noise, and contradiction.
 
@@ -170,6 +172,7 @@ relay/
 │   │   ├── watcher.ts          ← SSE subscriber per session (session.idle + session.compacted)
 │   │   ├── compaction.ts       ← Relay-triggered compaction + compactionInProgress/recentlyCompacted guards
 │   │   ├── graph-writer.ts     ← turn-level updates (session.idle) + compaction nodes (session.compacted)
+│   │   ├── bootstrap.ts        ← connect-time session export → bootstrap graph nodes + peer injection
 │   │   └── injector.ts         ← routes nodes, watchlist alerts, conflict alerts via prompt_async
 │   │                             (no watchlist-poller.ts — daemon handles alerts inline on session.idle)
 │   │
@@ -203,7 +206,7 @@ relay/
 
 ## What to Do When You Are Unsure
 
-**Unsure whether something belongs in V1:** Check `context.md` → "What Relay Is Not" and "The Core Mechanic". If it requires the plugin or a third LLM, it is V1.5 or later. If it doesn't map to the two sidecar mechanisms (turn-level update on `session.idle`, compaction node on `session.compacted`), ask before building it.
+**Unsure whether something belongs in V1:** Check `context.md` → "What Relay Is Not" and "The Core Mechanic". If it requires the plugin or a third LLM, it is V1.5 or later. If it doesn't map to the sidecar mechanisms (turn-level update on `session.idle`, compaction node on `session.compacted`, or connect-time bootstrap via session export), ask before building it.
 
 **Unsure how something should be implemented:** Check `solution.md`. Every major component has a design decision with a "why" attached.
 

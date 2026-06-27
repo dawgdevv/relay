@@ -61,7 +61,7 @@ Subscribes to `client.event.list()`. Processes two event types:
 7. Loop guard: if last message starts with `[Relay`, skip steps 3–6 entirely
 
 **On `session.compacted`:**
-1. Call `GET /session/:id/message`, find part with `summary: true`
+1. Call `GET /session/:id/message`, find the most recent part where `type === 'compaction' && summary === true` (see [OpenCode Summary Sources](#opencode-summary-sources))
 2. Parse structured sections (GOAL / WORK_DONE / FILES_CHANGED / DECISIONS / REMAINING)
 3. **Post-process to add peer awareness:** read current live Tier 1 nodes for all peer roles, construct a `peerAwareness` sentence from their current state — "Backend session is implementing JWT auth, affecting routes/auth.ts"
 4. Write new Tier 1 node (with the post-processed `peerAwareness`) → supersede previous → move old to Tier 2
@@ -72,6 +72,82 @@ Subscribes to `client.event.list()`. Processes two event types:
 
 **Note on V1 vs V1.5 for peer awareness in compaction:**
 In V1, `PEER_AWARENESS` is added by Relay post-processing the summary after compaction. In V1.5 (plugin), peer awareness is baked into the compaction prompt itself so the compaction LLM writes the `PEER_AWARENESS` section directly. The peer session receives equally useful information in both cases — the path to get there differs.
+
+---
+
+## OpenCode Summary Sources
+
+OpenCode has three distinct ways to read session context. People often refer to these interchangeably as "the summary endpoint." There is no dedicated `GET /summary` route. Each source has a different mechanism, output fidelity, and Relay use case.
+
+### 1 — Session Title (lightweight, automatic)
+
+OpenCode auto-generates a `title` on every session from the first user message, using a small model. Default titles follow `New session - {ISO timestamp}` until replaced.
+
+- **Access:** `GET /session/:id` — the `title` field on the session object
+- **Output:** One sentence. Not structured. Not useful for graph node content.
+- **Relay use:** `relay list` — human-readable labels per session. Zero LLM cost, always available.
+
+### 2 — Compaction Summary (rich, on-demand)
+
+When `SessionCompaction.process()` runs, OpenCode creates a synthetic assistant message with `mode: "compaction"` and a part where `type === 'compaction' && summary === true`. This is the rich structured summary — everything the session knows, did, and decided.
+
+- **Access:** `GET /session/:id/message` — scan messages for the compaction part. No dedicated endpoint.
+- **Output:** Full compaction text, parseable into GOAL / WORK_DONE / FILES_CHANGED / DECISIONS / REMAINING when the prompt produces structured sections.
+- **Relay use:** Watcher loop on `session.compacted` — primary graph node content after every compaction.
+
+**Extraction (one REST call, no plugin):**
+
+```typescript
+const messages = await client.session.message.list({
+  path: { id: sessionId }
+})
+
+const compactionMessage = [...messages]
+  .reverse()
+  .find(msg =>
+    msg.parts.some(p => p.type === 'compaction' && p.summary === true)
+  )
+
+const summaryPart = compactionMessage?.parts.find(
+  p => p.type === 'compaction' && p.summary === true
+)
+
+const summaryText = summaryPart?.text  // full compaction summary text
+```
+
+### 3 — Session Export (full fidelity, CLI only)
+
+The OpenCode CLI exposes `opencode session export` — full session data as JSON including all messages, parts, tool calls, and metadata. Unlike compaction (lossy, potentially truncating detail), export preserves exact decisions, rationale, and context.
+
+- **Access:** Subprocess only — not an HTTP endpoint:
+  ```typescript
+  const { stdout } = await execa('opencode', [
+    'session', 'export', sessionId, '--format', 'json'
+  ])
+  const fullSession = JSON.parse(stdout)
+  ```
+- **Output:** Complete uncompressed session history.
+- **Relay use:** `relay connect` — once at startup, before the watcher loop. Export both sessions, extract the last 10–15 messages, seed bootstrap graph nodes, inject peer context immediately. No waiting for the first compaction cycle.
+
+### When Relay Uses Each
+
+```
+Session title (GET /session/:id)
+  → relay list
+  → human-readable label per session
+  → zero LLM cost, always available
+
+Compaction summary (GET /session/:id/message → filter summary:true)
+  → watcher loop on session.compacted
+  → structured milestone summary
+  → primary graph node content after compaction
+
+Session export (opencode session export :id --format json)
+  → relay connect (once, at startup)
+  → full uncompressed history
+  → last N messages bootstrap initial graph nodes
+  → richer initial context than waiting for first compaction
+```
 
 ---
 
@@ -252,7 +328,35 @@ const guardsPass = (
 if (milestoneReached && guardsPass) trigger()
 ```
 
-**`relay connect` startup sequence:** Triggers initial compaction on both sessions before starting the watcher loop, ensuring both sessions have Tier 1 nodes before the first coordination cycle. Uses the same 65% guard — if a session is above 65% at startup, it waits for the session to become idle before triggering.
+**`relay connect` startup sequence — export bootstrap (not initial compaction):**
+
+Relay does not wait for the first compaction cycle to populate the graph. On connect, it exports both sessions and seeds bootstrap nodes immediately:
+
+```
+relay connect frontend backend
+
+  step 1: export both sessions
+    execa opencode session export <frontend-id> --format json
+    execa opencode session export <backend-id>  --format json
+
+  step 2: extract last 15 messages from each
+    filter: role === 'assistant', last 15 turns
+    collect: tool calls where tool === 'edit' or 'write'
+    collect: text parts for decision extraction
+
+  step 3: write bootstrap graph nodes
+    frontend node: filesChanged from tool history, text from last turn
+    backend node:  filesChanged from tool history, text from last turn
+
+  step 4: immediately inject bootstrap context into each peer
+    frontend gets: backend's bootstrap node as [Relay · backend · bootstrap]
+    backend gets:  frontend's bootstrap node as [Relay · frontend · bootstrap]
+
+  step 5: start watcher loop
+    from this point: session.idle + diff + session.compacted as normal
+```
+
+Both sessions have each other's current context within seconds of connect. Relay-triggered compaction continues on the normal milestone schedule (20 min / 3 watchlist hits / 15 turns) — bootstrap replaces the old "trigger compaction on connect" pattern, which burned tokens and added latency before any coordination value.
 
 ---
 
@@ -282,10 +386,10 @@ if (milestoneReached && guardsPass) trigger()
 Allocates a free port, spawns `opencode serve --port <N>`, confirms health, stores `{ role, port, pid, sessionId, directory }` in `~/.relay/sessions.json`, launches `opencode attach http://localhost:<N>` for the developer. Also ensures the Relay plugin is installed at `~/.config/opencode/plugin/relay.ts`.
 
 **`relay list`**
-Reads the registry, pings `GET /global/health` on each port, renders live vs dead sessions with roles, ports, directories, and the last time each session compacted.
+Reads the registry, pings `GET /global/health` on each port, fetches `GET /session/:id` for live sessions to display the auto-generated `title` as a human-readable label. Renders live vs dead sessions with roles, ports, directories, titles, and the last time each session compacted.
 
 **`relay connect <roleA> <roleB>`**
-Triggers compaction on both sessions (with usage guard), waits for initial Tier 1 nodes, starts the watcher daemon. Prints a live feed of every compaction event and watchlist hit. Runs until SIGINT.
+Exports both sessions via `opencode session export`, writes bootstrap Tier 1 nodes from the last 15 messages, injects bootstrap context into each peer, then starts the watcher daemon. Prints a live feed of every compaction event and watchlist hit. Runs until SIGINT.
 
 **`relay status`**
 Reads the graph and injection log. Renders: for each role, the current Tier 1 node summary, when it was last compacted, and what was injected into which peer. The instrument panel.
@@ -339,8 +443,11 @@ On every Relay startup: ping health on all registered ports, remove dead entries
 
 ## Key Design Decisions and Why
 
-**Why two graph update mechanisms in V1 (not just compaction)?**
-Compaction fires at most once per 20 minutes on Relay's schedule. A session that changes `routes/auth.ts` at turn 3 produces no compaction node until minute 20. The peer session is blind for that entire window. `session.idle` + diff covers the turn-level file change signal after every turn — the peer gets a watchlist alert within seconds of the turn completing, not at compaction time. Compaction covers the rich structured summary. Both are necessary.
+**Why three summary sources, two ongoing graph update mechanisms?**
+Connect-time bootstrap (session export) eliminates the cold-start problem — the graph is populated from minute one, not after the first compaction 20–30 minutes in. Two mechanisms keep it current after connect: `session.idle` + diff for turn-level file changes (watchlist alerts within seconds), and `session.compacted` for rich structured milestone summaries. Compaction alone would leave peers blind between compactions; turn-level updates alone lack structured decision history. Bootstrap + both ongoing mechanisms together make coordination immediately useful and continuously current.
+
+**Why session export bootstrap instead of initial compaction on connect?**
+Triggering compaction at connect burns tokens, adds latency, and risks the cascade if dedup guards are not fully wired. Session export is lossless, synchronous, and requires no LLM call. Extracting the last 15 messages plus edit/write tool history produces richer initial context than a fresh compaction would for sessions that already have history. Compaction remains on the normal milestone schedule after connect.
 
 **Why does Relay trigger compaction rather than waiting for OpenCode's 75% threshold?**
 OpenCode compacts at 75% token usage. At that point, the model is already somewhat degraded — quality drops significantly after ~50% context. Triggering at 65% means the compaction LLM has more headroom to reason clearly about what happened, producing higher-quality graph nodes. Earlier compaction also means the session's context is regularly refreshed, not just rescued at overflow. Additionally, the overflow-triggered compaction has a known infinite-loop bug — triggering early eliminates the risk entirely.
@@ -383,13 +490,14 @@ relay/
       watcher.ts            ← SSE subscriber per session (session.idle + session.compacted)
       compaction.ts         ← Relay-triggered compaction + compactionInProgress/recentlyCompacted guards
       graph-writer.ts       ← turn-level updates (session.idle) + compaction nodes (session.compacted)
+      bootstrap.ts          ← connect-time session export → bootstrap graph nodes + peer injection
       injector.ts           ← routes nodes, watchlist alerts, conflict alerts via prompt_async
 
     graph/
       store.ts              ← atomic reads/writes to graph.json (never fs.writeFile directly)
       node.ts               ← GraphNode type + tier management + supersession logic
       query.ts              ← getLiveNodes(), getArchived(), findConflicts()
-      parser.ts             ← parseCompactionSummary() + buildPeerAwareness()
+      parser.ts             ← parseCompactionSummary() + buildPeerAwareness() + extractBootstrapFromExport()
 
     registry/
       store.ts              ← sessions.json via conf
@@ -429,7 +537,9 @@ Every architectural decision in V1 is made assuming the transport will be swappe
 ```typescript
 interface AgentAdapter {
   observe(onCompacted: (sessionId: string) => void, onIdle: (sessionId: string) => void): () => void
-  getCompactionSummary(sessionId: string): Promise<string | null>
+  getCompactionSummary(sessionId: string): Promise<string | null>  // GET /message → compaction part
+  getSessionTitle(sessionId: string): Promise<string>               // GET /session/:id → title
+  exportSession(sessionId: string): Promise<ExportedSession>         // opencode session export subprocess
   getDiff(sessionId: string): Promise<FileDiff[]>
   inject(sessionId: string, message: string): Promise<void>
   triggerCompaction(sessionId: string): Promise<void>

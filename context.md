@@ -65,10 +65,16 @@ Every turn   →  session.idle fires (SSE)
 Every ~20min →  Relay calls POST /session/:id/compact (milestone trigger)
   or 3 hits       session.compacted fires (SSE)
   or 15 turns     daemon reads compaction summary from GET /session/:id/message
+                  (filter: type === 'compaction' && summary === true — no /summary endpoint)
                   parses structured sections, writes new Tier 1 node, supersedes old
                   Relay post-processes: adds PEER_AWARENESS from current graph state
                   injects into peer sessions via POST /session/:id/prompt_async
                   [one LLM call — scheduled, session-level rich summary]
+
+On connect    →  relay connect exports both sessions via opencode session export
+  (once)          extracts last 15 messages + edit/write tool history
+                  writes bootstrap Tier 1 nodes, injects [Relay · role · bootstrap] to peers
+                  [zero LLM — connect-time only, full-fidelity history]
 ```
 
 **V1.5 — optional plugin enhancement (`relay install`):**
@@ -88,7 +94,7 @@ Before compaction →  experimental.session.compacting (Hook 3)
 
 The plugin makes Relay better. It does not make Relay possible. V1 delivers full coordination value without any plugin.
 
-Every line of V1 implementation code maps to one of the two sidecar mechanisms. If it does not, ask whether it belongs in V1.
+Every line of V1 implementation code maps to one of the sidecar mechanisms above (turn-level update, compaction node, or connect-time bootstrap). If it does not, ask whether it belongs in V1.
 
 ---
 
@@ -171,7 +177,7 @@ Do not skip phases. Phase 4 must run in log-only mode against real sessions — 
 
 The graph update cycle and the deduplication guards that keep it stable.
 
-The graph is useful if it is current and if it never cascades. `session.idle` + diff keeps it current at the turn level — every turn the live node is updated with what changed. Relay-triggered compaction keeps it current at the summary level on a predictable schedule. These two mechanisms together mean the graph is never more than one turn stale for file changes and never more than 20 minutes stale for full structured summaries.
+The graph is useful if it is current and if it never cascades. Connect-time session export bootstrap eliminates the cold-start window — peers have context from the moment `relay connect` runs, not after the first compaction 20–30 minutes later. `session.idle` + diff keeps the graph current at the turn level — every turn the live node is updated with what changed. Relay-triggered compaction keeps it current at the summary level on a predictable schedule. These mechanisms together mean the graph is never empty at connect, never more than one turn stale for file changes, and never more than 20 minutes stale for full structured summaries.
 
 The dedup guards are the difference between a system that runs stably and one that cascades into a compaction loop that burns tokens and fills both sessions with noise. They are not optional. They go in before Relay-triggered compaction goes in.
 
@@ -181,7 +187,9 @@ When in doubt about an implementation decision, ask: does this keep the graph mo
 
 ## What Success Looks Like for V1
 
-Two OpenCode sessions already running on the same project. The developer runs `relay connect --session http://localhost:4200 --role frontend --session http://localhost:4201 --role backend`. No plugin installation. No session restart. It just connects.
+Two OpenCode sessions already running on the same project. The developer runs `relay connect frontend backend`. No plugin installation. No session restart. It just connects.
+
+Within seconds, Relay exports both sessions, seeds bootstrap graph nodes from their recent history, and injects each session's context into its peer — no waiting for the first compaction cycle.
 
 The backend session edits `routes/auth.ts`. On the next `session.idle`, the daemon fetches the diff, sees `routes/auth.ts` changed, updates the live Tier 1 backend graph node, and sends a watchlist alert to the frontend session within seconds of the turn completing.
 
